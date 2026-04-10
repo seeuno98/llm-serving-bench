@@ -1,0 +1,31 @@
+# Core
+torch>=2.1.0
+transformers>=4.40.0
+accelerate>=0.29.0
+
+# Quantization
+bitsandbytes>=0.43.0
+
+# Serving
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+pydantic>=2.7.0
+
+# Data / results
+pandas>=2.2.0
+pyarrow>=16.0.0
+
+# Plotting
+matplotlib>=3.8.0
+seaborn>=0.13.0
+
+# Config / CLI
+pyyaml>=6.0.1
+typer>=0.12.0
+
+# Optional: vLLM (install separately — requires specific CUDA build)
+# vllm>=0.4.0
+
+# Dev / test
+pytest>=8.2.0
+pytest-cov>=5.0.0

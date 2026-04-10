@@ -1,0 +1,30 @@
+# Model configurations for benchmarking.
+# Each key is an alias used in experiment scripts.
+
+tinyllama:
+  model_name: "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+  dtype: "float16"         # float16 | bfloat16 | float32
+  device_map: "auto"       # auto | cpu | cuda:0
+  trust_remote_code: false
+  max_model_len: 2048
+
+phi2:
+  model_name: "microsoft/phi-2"
+  dtype: "float16"
+  device_map: "auto"
+  trust_remote_code: false
+  max_model_len: 2048
+
+mistral_7b:
+  model_name: "mistralai/Mistral-7B-Instruct-v0.2"
+  dtype: "bfloat16"
+  device_map: "auto"
+  trust_remote_code: false
+  max_model_len: 4096
+
+llama3_8b:
+  model_name: "meta-llama/Meta-Llama-3-8B-Instruct"
+  dtype: "bfloat16"
+  device_map: "auto"
+  trust_remote_code: false
+  max_model_len: 4096

@@ -1,0 +1,38 @@
+# Defines the sweep dimensions for run_matrix.py.
+# Every combination of the listed values is benchmarked.
+
+model_keys:
+  - tinyllama
+
+runner_types:
+  - hf              # Plain HuggingFace transformers
+  # - hf_quantized  # Uncomment to include quantized runs
+  # - vllm          # Uncomment if vLLM is installed
+
+quantization_levels:
+  - none
+  # - int8
+  # - int4
+
+use_cache_values:
+  - true
+  - false
+
+batch_sizes:
+  - 1
+  - 4
+
+prompt_length_buckets:
+  short: 64
+  medium: 256
+  long: 512
+
+max_new_tokens: 128
+
+# Number of warm-up runs before recording metrics
+warmup_runs: 1
+
+# Number of timed runs per configuration
+timed_runs: 3
+
+output_file: "data/results/matrix.csv"

@@ -1,0 +1,50 @@
+# Prompt buckets for benchmarking.
+# Each bucket provides representative prompts of roughly that token length.
+# Scripts will pad or truncate to hit exact token counts when needed.
+
+short:
+  target_tokens: 64
+  prompts:
+    - "What is machine learning?"
+    - "Explain what a neural network does."
+    - "What is the difference between supervised and unsupervised learning?"
+    - "Define gradient descent in one sentence."
+
+medium:
+  target_tokens: 256
+  prompts:
+    - >
+      You are a helpful assistant. Explain the transformer architecture in detail,
+      covering self-attention, positional encoding, feed-forward layers, and how
+      the encoder-decoder structure enables sequence-to-sequence tasks. Be precise
+      but accessible to someone with a machine learning background.
+    - >
+      Describe the key differences between BERT and GPT-style language models.
+      Include their pretraining objectives, typical downstream task setups, and
+      when you would prefer one over the other for a production NLP system.
+    - >
+      What are the main bottlenecks when serving large language models at scale?
+      Discuss memory bandwidth, KV-cache size, batching strategies, and how
+      quantization helps reduce serving costs without catastrophic quality loss.
+
+long:
+  target_tokens: 512
+  prompts:
+    - >
+      You are a senior machine learning engineer reviewing a design document.
+      The proposal is to deploy a 7B parameter instruction-tuned language model
+      to serve a customer support chatbot handling 500 requests per minute at peak.
+      The infrastructure team has budgeted two A100 80GB GPUs.
+      Please provide a detailed technical review covering: (1) whether the hardware
+      is sufficient, (2) recommended serving framework and quantization strategy,
+      (3) batching and concurrency considerations, (4) latency SLOs that are
+      realistic for this setup, (5) monitoring and alerting recommendations,
+      and (6) failure modes to plan for. Be specific and actionable.
+    - >
+      Write a comprehensive tutorial on implementing KV-cache from scratch in
+      PyTorch. Start from the basic idea of why re-computing key and value
+      projections is wasteful, show the data structure used to store past KV
+      pairs, explain how attention masks must be updated for cached sequences,
+      discuss memory trade-offs, and finish with a worked example comparing
+      generation latency with and without caching across several sequence lengths.
+      Include code snippets throughout.

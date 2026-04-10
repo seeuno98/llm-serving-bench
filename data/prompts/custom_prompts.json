@@ -1,0 +1,7 @@
+[
+  {"text": "What is machine learning?"},
+  {"text": "Explain the attention mechanism in transformers."},
+  {"text": "What are the main trade-offs between model accuracy and inference speed?"},
+  {"text": "Describe how quantization reduces memory usage in neural networks."},
+  {"text": "What is the difference between a language model and a chat model?"}
+]
