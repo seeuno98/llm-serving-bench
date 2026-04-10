@@ -72,39 +72,52 @@ pip install -r requirements.txt
 
 ## Quick start — first benchmark
 
+> **Note:** First-run latency can be inflated by JIT compilation, GPU cache
+> warming, and OS-level memory effects.  Always use repeated measured runs
+> and discard warmup iterations — do not draw conclusions from a single cold
+> execution.
+
 ```bash
-# Run the baseline KV-cache comparison on a small model
+# Run the baseline KV-cache comparison (2 warmup + 5 measured runs per config)
 bash scripts/run_baseline.sh
 
-# Or invoke the experiment directly:
+# Or invoke the experiment directly with explicit warmup and run counts:
 python -m src.experiments.kv_cache \
-    --model configs/model_configs.yaml \
     --model-key tinyllama \
+    --warmup-runs 2 \
+    --runs 5 \
     --output data/results/baseline.csv
 ```
 
 After the run you'll find:
-- `data/results/baseline.csv` — raw metrics
-- `data/results/plots/latency_vs_prompt_length.png` — latency plot
+- `data/results/baseline.csv` — raw per-run metrics (all measured iterations)
+- `data/results/baseline_summary.csv` — aggregated stats (mean/median/min/max per config)
+- `data/results/plots/kv_cache_latency.png` — latency plot (drawn from summary means)
 
 ---
 
 ## Running individual benchmarks
 
-### Single request
+### Single benchmark (with warmup + repeated runs)
 ```bash
 python -m src.benchmarks.run_single \
     --model-name TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --prompt "Explain transformers in one paragraph." \
-    --max-new-tokens 128
+    --max-new-tokens 128 \
+    --warmup-runs 2 \
+    --runs 5 \
+    --output data/results/single.csv
 ```
 
 ### Full matrix sweep
 ```bash
 python -m src.benchmarks.run_matrix \
     --config configs/benchmark_matrix.yaml \
+    --warmup-runs 2 \
+    --runs 5 \
     --output data/results/matrix.csv
 ```
+This produces both `matrix.csv` (raw) and `matrix_summary.csv` (aggregated).
 
 ### Quantization comparison
 ```bash
@@ -156,6 +169,64 @@ Each benchmark row saved to CSV:
 | error_message | str | Error description if `success=False` |
 
 ---
+
+## KV Cache Benchmark Findings
+
+We evaluated the impact of KV caching on inference performance across different prompt lengths using TinyLlama (1.1B).
+
+### Key observations
+* **Short prompts (≤ 6 tokens)**
+
+  KV cache degrades performance:
+
+  * latency increased from ~185 ms → ~242 ms
+  * throughput decreased from ~72 → ~54 tokens/sec
+
+* **Medium prompts (~60 tokens)**
+
+  KV cache still shows slight overhead with minimal benefit.
+
+* **Longer prompts (~150 tokens)**
+
+  KV cache becomes beneficial:
+  * latency reduced from ~2545 ms → ~2303 ms
+  * throughput improved from ~50 → ~58 tokens/sec
+  
+### Insight
+
+KV cache introduces overhead (memory allocation, bookkeeping) and is not universally beneficial.
+It provides measurable gains only once sequence length is sufficiently large to amortize that overhead.
+
+### Additional observations
+* **Time-to-first-token (TTFT)** is slightly higher with caching, indicating initialization cost.
+* **Variance increases for longer sequences**, likely due to GPU memory pressure and kernel scheduling effects.
+
+
+## Batching Findings
+
+### Batching impact
+
+Increasing batch size from 1 → 4 significantly improves throughput:
+
+- Short prompts:
+  - ~70 → ~250 tokens/sec (~3.5x increase)
+
+- Long prompts:
+  - ~50 → ~255 tokens/sec (~5x increase)
+
+Batching amortizes model compute across multiple requests, making it one of the most effective strategies for improving inference throughput.
+
+### Interaction with KV cache
+
+For long prompts (150 tokens):
+
+- KV cache + batching achieved the highest throughput (~255 tokens/sec)
+- No-cache + batching was significantly slower (~157 tokens/sec)
+
+This suggests that:
+- batching improves overall utilization
+- KV cache improves per-sequence efficiency
+- combining both yields the best performance for long-context inference
 
 ## Configuration
 

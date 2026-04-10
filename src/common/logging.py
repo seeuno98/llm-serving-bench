@@ -60,6 +60,32 @@ def _append_parquet(df_new: pd.DataFrame, path: Path) -> None:
         df_new.to_parquet(path, index=False)
 
 
+def save_summary(
+    results: Sequence[BenchmarkResult],
+    raw_path: str | Path,
+) -> Path:
+    """
+    Aggregate *results* and write a summary CSV next to the raw file.
+
+    The summary path is derived from *raw_path* by appending ``_summary``
+    before the extension (e.g. ``baseline.csv`` → ``baseline_summary.csv``).
+    Failed runs are excluded from numeric stats but counted in success_rate.
+
+    Returns
+    -------
+    Resolved Path of the written summary file.
+    """
+    from src.common.aggregation import aggregate_results, summary_path
+
+    raw_path = Path(raw_path)
+    df = pd.DataFrame([r.to_dict() for r in results])
+    summary_df = aggregate_results(df)
+    out = summary_path(raw_path)
+    ensure_dir(out.parent)
+    summary_df.to_csv(out, index=False)
+    return out.resolve()
+
+
 def load_results(path: str | Path) -> pd.DataFrame:
     """Load a previously saved results file (CSV or Parquet) into a DataFrame."""
     path = Path(path)

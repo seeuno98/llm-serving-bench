@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import time
+from threading import Thread
 from typing import Any
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
-from threading import Thread
 
 from src.common.metrics import BenchmarkResult, Timer, compute_tokens_per_sec
 from src.common.utils import get_device, peak_memory_mb, reset_peak_memory, set_seed
@@ -131,9 +131,18 @@ class HFRunner:
         }
 
         first_token_time: list[float] = []
-        start = time.perf_counter()
 
-        thread = Thread(target=self.model.generate, kwargs=gen_kwargs)
+        def _generate() -> None:
+            # torch.no_grad() is thread-local; set it inside the worker thread.
+            with torch.no_grad():
+                self.model.generate(**gen_kwargs)
+
+        # Flush pending CUDA kernels so timing starts from a clean slate.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        start = time.perf_counter()
+        thread = Thread(target=_generate)
         thread.start()
 
         tokens: list[str] = []
@@ -143,14 +152,21 @@ class HFRunner:
             tokens.append(token_text)
 
         thread.join()
+
+        # Ensure all CUDA work has completed before recording the end time.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
         end = time.perf_counter()
 
         latency_ms = (end - start) * 1_000
         ttft_ms = (
             (first_token_time[0] - start) * 1_000 if first_token_time else latency_ms
         )
-        # Approximate output token count from generated text
-        num_tokens = len(self.tokenizer("".join(tokens), add_special_tokens=False)["input_ids"])
+        # Count streamed chunks as the approximate output token count.
+        # This avoids re-tokenizing joined text, which can give different counts
+        # due to tokenizer boundary effects when subword pieces are concatenated.
+        num_tokens = len(tokens)
         return ttft_ms, latency_ms, num_tokens
 
     def _generate_batch(
@@ -160,6 +176,9 @@ class HFRunner:
         use_cache: bool,
     ) -> tuple[float, float, int]:
         """Non-streaming batch generation; TTFT approximated as latency."""
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
         with torch.no_grad():
             with Timer() as t:
                 output_ids = self.model.generate(
@@ -168,6 +187,10 @@ class HFRunner:
                     use_cache=use_cache,
                     do_sample=False,
                 )
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
         latency_ms = t.elapsed_ms
         prompt_len = inputs["input_ids"].shape[1]
         num_tokens = int((output_ids.shape[1] - prompt_len) * output_ids.shape[0])

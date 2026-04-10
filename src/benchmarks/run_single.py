@@ -6,18 +6,20 @@ python -m src.benchmarks.run_single \\
     --model-name TinyLlama/TinyLlama-1.1B-Chat-v1.0 \\
     --prompt "Explain transformers in one paragraph." \\
     --max-new-tokens 128 \\
+    --warmup-runs 2 \\
+    --runs 5 \\
     --output data/results/single.csv
 """
 
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import typer
 
-from src.common.logging import save_results
+from src.benchmarks.executor import run_with_warmup
+from src.common.logging import save_results, save_summary
 from src.common.metrics import BenchmarkResult
 
 app = typer.Typer(add_completion=False)
@@ -44,16 +46,21 @@ def main(
     use_cache: bool = typer.Option(True, "--use-cache/--no-cache"),
     batch_size: int = typer.Option(1, "--batch-size"),
     dtype: str = typer.Option("float16", "--dtype"),
-    output: str = typer.Option("", "--output", "-o", help="Path to output CSV/parquet"),
+    output: str = typer.Option("", "--output", "-o", help="Path to output CSV"),
     seed: int = typer.Option(42, "--seed"),
-    json_output: bool = typer.Option(False, "--json", help="Print result as JSON"),
+    warmup_runs: int = typer.Option(
+        2, "--warmup-runs", help="Warmup iterations to discard before measuring"
+    ),
+    runs: int = typer.Option(
+        5, "--runs", help="Number of measured iterations to record"
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print results as JSON array"),
 ) -> None:
-    """Run a single generation benchmark and optionally save to CSV."""
-    result = _build_and_run(
-        runner=runner,
-        model_name=model_name,
-        quantization=quantization,
-        dtype=dtype,
+    """Run a benchmark with warmup and repeated measured runs; save raw + summary CSV."""
+    r = _build_runner(runner, model_name, quantization, dtype)
+
+    label = f"{model_name} | {runner} | cache={use_cache} | bs={batch_size}"
+    run_fn = lambda: r.run(  # noqa: E731
         prompt=prompt,
         max_new_tokens=max_new_tokens,
         use_cache=use_cache,
@@ -61,73 +68,88 @@ def main(
         seed=seed,
     )
 
+    results = run_with_warmup(run_fn, warmup_runs=warmup_runs, measured_runs=runs, label=label)
+
     if json_output:
-        print(json.dumps(result.to_dict(), indent=2))
+        print(json.dumps([res.to_dict() for res in results], indent=2))
     else:
-        _print_result(result)
+        _print_summary(results)
+
+    any_failed = not all(res.success for res in results)
 
     if output:
-        path = save_results([result], output)
-        typer.echo(f"\nResult saved to: {path}")
+        raw_path = save_results(results, output)
+        typer.echo(f"\nRaw results : {raw_path}")
+        summary_path = save_summary(results, raw_path)
+        typer.echo(f"Summary     : {summary_path}")
 
-    if not result.success:
+    if any_failed:
         raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------------------
+# Runner construction (separated from execution so the object is built once)
+# ---------------------------------------------------------------------------
 
-def _build_and_run(
-    runner: str,
-    model_name: str,
-    quantization: str,
-    dtype: str,
-    prompt: str,
-    max_new_tokens: int,
-    use_cache: bool,
-    batch_size: int,
-    seed: int,
-) -> BenchmarkResult:
+def _build_runner(runner: str, model_name: str, quantization: str, dtype: str):
+    """Construct and return the appropriate runner object."""
     if runner == "hf":
         from src.models.hf_runner import HFRunner
-        r = HFRunner(model_name=model_name, dtype=dtype)
-    elif runner == "hf_quantized":
+        return HFRunner(model_name=model_name, dtype=dtype)
+    if runner == "hf_quantized":
         from src.models.hf_quantized_runner import HFQuantizedRunner
         if quantization == "none":
             quantization = "int8"
-        r = HFQuantizedRunner(model_name=model_name, quantization=quantization, dtype=dtype)
-    elif runner == "vllm":
+        return HFQuantizedRunner(model_name=model_name, quantization=quantization, dtype=dtype)
+    if runner == "vllm":
         from src.models.vllm_runner import VLLMRunner
-        r = VLLMRunner(model_name=model_name, dtype=dtype)
-    else:
-        typer.echo(f"Unknown runner '{runner}'. Choose hf | hf_quantized | vllm", err=True)
-        raise typer.Exit(code=2)
-
-    return r.run(
-        prompt=prompt,
-        max_new_tokens=max_new_tokens,
-        use_cache=use_cache,
-        batch_size=batch_size,
-        seed=seed,
-    )
+        return VLLMRunner(model_name=model_name, dtype=dtype)
+    typer.echo(f"Unknown runner '{runner}'. Choose hf | hf_quantized | vllm", err=True)
+    raise typer.Exit(code=2)
 
 
-def _print_result(r: BenchmarkResult) -> None:
-    status = "OK" if r.success else f"FAILED: {r.error_message}"
+# ---------------------------------------------------------------------------
+# Printing
+# ---------------------------------------------------------------------------
+
+def _print_summary(results: list[BenchmarkResult]) -> None:
+    successful = [r for r in results if r.success]
+    if not results:
+        return
+
+    r0 = results[0]
     typer.echo(f"""
---- Benchmark Result ---
-Model        : {r.model_name}
-Runner       : {r.runner_type}
-Quantization : {r.quantization}
-use_cache    : {r.use_cache}
-Batch size   : {r.batch_size}
-Prompt len   : {r.prompt_length} tokens
-Max new tok  : {r.max_new_tokens}
-TTFT         : {r.ttft_ms:.1f} ms
-Latency      : {r.latency_ms:.1f} ms
-Throughput   : {r.tokens_per_sec:.1f} tok/s
-Peak memory  : {r.peak_memory_mb:.1f} MB
-Status       : {status}
-""")
+--- Benchmark Summary ({len(successful)}/{len(results)} runs succeeded) ---
+Model        : {r0.model_name}
+Runner       : {r0.runner_type}
+Quantization : {r0.quantization}
+use_cache    : {r0.use_cache}
+Batch size   : {r0.batch_size}
+Prompt len   : {r0.prompt_length} tokens
+Max new tok  : {r0.max_new_tokens}""")
+
+    if successful:
+        ttfts = [r.ttft_ms for r in successful]
+        lats = [r.latency_ms for r in successful]
+        toks = [r.tokens_per_sec for r in successful]
+        typer.echo(
+            f"TTFT         : mean={_mean(ttfts):.1f} ms  "
+            f"min={min(ttfts):.1f}  max={max(ttfts):.1f}\n"
+            f"Latency      : mean={_mean(lats):.1f} ms  "
+            f"min={min(lats):.1f}  max={max(lats):.1f}\n"
+            f"Throughput   : mean={_mean(toks):.1f} tok/s\n"
+            f"Peak memory  : {max(r.peak_memory_mb for r in successful):.1f} MB"
+        )
+    else:
+        typer.echo("All runs failed.")
+        for r in results:
+            typer.echo(f"  error: {r.error_message}")
+
+    typer.echo("")
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
 
 
 if __name__ == "__main__":

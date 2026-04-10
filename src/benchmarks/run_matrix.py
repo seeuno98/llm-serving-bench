@@ -5,6 +5,8 @@ Usage
 python -m src.benchmarks.run_matrix \\
     --config configs/benchmark_matrix.yaml \\
     --model-config configs/model_configs.yaml \\
+    --warmup-runs 2 \\
+    --runs 5 \\
     --output data/results/matrix.csv
 """
 
@@ -16,9 +18,10 @@ from typing import Any
 
 import typer
 
+from src.benchmarks.executor import run_with_warmup
 from src.benchmarks.prompts import load_prompts_from_yaml
-from src.benchmarks.run_single import _build_and_run
-from src.common.logging import save_results
+from src.benchmarks.run_single import _build_runner
+from src.common.logging import save_results, save_summary
 from src.common.metrics import BenchmarkResult
 from src.common.utils import load_yaml, repo_root
 
@@ -49,8 +52,18 @@ def main(
         "-o",
         help="Output CSV path (overrides matrix config)",
     ),
+    warmup_runs: int = typer.Option(
+        -1,
+        "--warmup-runs",
+        help="Warmup iterations per config (overrides matrix YAML; default 2)",
+    ),
+    runs: int = typer.Option(
+        -1,
+        "--runs",
+        help="Measured iterations per config (overrides matrix YAML; default 5)",
+    ),
     dry_run: bool = typer.Option(
-        False, "--dry-run", help="Print planned runs without executing"
+        False, "--dry-run", help="Print planned configs without executing"
     ),
 ) -> None:
     """Sweep all combinations defined in benchmark_matrix.yaml."""
@@ -59,12 +72,13 @@ def main(
     model_cfgs = load_yaml(root / model_config)
 
     output_path = output or matrix.get("output_file", "data/results/matrix.csv")
-    warmup = matrix.get("warmup_runs", 1)
-    timed = matrix.get("timed_runs", 3)
+    # CLI flags take precedence over YAML; fall back to YAML or hardcoded defaults.
+    n_warmup = warmup_runs if warmup_runs >= 0 else matrix.get("warmup_runs", 2)
+    n_runs = runs if runs >= 0 else matrix.get("timed_runs", 5)
     max_new_tokens = matrix.get("max_new_tokens", 128)
     prompt_buckets: dict[str, int] = matrix.get("prompt_length_buckets", {"short": 64})
 
-    runs = list(
+    configs = list(
         itertools.product(
             matrix.get("model_keys", []),
             matrix.get("runner_types", ["hf"]),
@@ -75,66 +89,62 @@ def main(
         )
     )
 
-    total = len(runs) * timed
-    typer.echo(f"Planned {len(runs)} configurations × {timed} timed runs = {total} total runs")
+    typer.echo(
+        f"Planned {len(configs)} config(s) × {n_warmup} warmup + {n_runs} measured "
+        f"= {len(configs) * n_runs} total measured runs"
+    )
 
     if dry_run:
-        for r in runs:
-            typer.echo(f"  {r}")
+        for cfg in configs:
+            typer.echo(f"  {cfg}")
         return
 
     all_results: list[BenchmarkResult] = []
+    # Cache runners keyed by (runner_type, model_name, quantization, dtype) so
+    # the model is loaded once per unique backend, not once per config row.
+    runner_cache: dict[tuple, Any] = {}
 
-    for idx, (model_key, runner_type, quant, use_cache, batch_size, bucket) in enumerate(runs, 1):
+    for idx, (model_key, runner_type, quant, use_cache, batch_size, bucket) in enumerate(configs, 1):
         cfg = model_cfgs.get(model_key, {})
         model_name: str = cfg.get("model_name", model_key)
         dtype: str = cfg.get("dtype", "float16")
 
-        # Load a representative prompt for this bucket
+        runner_key = (runner_type, model_name, quant, dtype)
+        if runner_key not in runner_cache:
+            typer.echo(f"Loading runner: {runner_type}  model={model_name}  quant={quant}")
+            runner_cache[runner_key] = _build_runner(runner_type, model_name, quant, dtype)
+        runner = runner_cache[runner_key]
+
         try:
             prompts = load_prompts_from_yaml(root / prompt_config, bucket=bucket)
             prompt = prompts[0] if prompts else "Describe machine learning."
         except Exception:
             prompt = "Describe machine learning."
 
-        typer.echo(
-            f"[{idx}/{len(runs)}] {model_key} | {runner_type} | {quant} | "
+        label = (
+            f"[{idx}/{len(configs)}] {model_key} | {runner_type} | {quant} | "
             f"cache={use_cache} | bs={batch_size} | {bucket}"
         )
+        run_fn = lambda: runner.run(  # noqa: E731
+            prompt=prompt,
+            max_new_tokens=max_new_tokens,
+            use_cache=use_cache,
+            batch_size=batch_size,
+            seed=42,
+        )
 
-        # Warm-up (results discarded)
-        for _ in range(warmup):
-            _build_and_run(
-                runner=runner_type,
-                model_name=model_name,
-                quantization=quant,
-                dtype=dtype,
-                prompt=prompt,
-                max_new_tokens=max_new_tokens,
-                use_cache=use_cache,
-                batch_size=batch_size,
-                seed=0,
-            )
+        batch_results = run_with_warmup(
+            run_fn, warmup_runs=n_warmup, measured_runs=n_runs, label=label
+        )
+        all_results.extend(batch_results)
 
-        # Timed runs
-        for run_idx in range(timed):
-            result = _build_and_run(
-                runner=runner_type,
-                model_name=model_name,
-                quantization=quant,
-                dtype=dtype,
-                prompt=prompt,
-                max_new_tokens=max_new_tokens,
-                use_cache=use_cache,
-                batch_size=batch_size,
-                seed=run_idx,
-            )
-            all_results.append(result)
+        # Flush raw results after each config so partial runs are not lost.
+        save_results(batch_results, root / output_path)
 
-        # Flush after each config so partial results are safe
-        save_results(all_results[-timed:], root / output_path)
-
-    typer.echo(f"\nAll done. Results saved to: {root / output_path}")
+    raw_path = (root / output_path).resolve()
+    summary_path = save_summary(all_results, raw_path)
+    typer.echo(f"\nRaw results : {raw_path}")
+    typer.echo(f"Summary     : {summary_path}")
 
 
 if __name__ == "__main__":

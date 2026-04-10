@@ -1,7 +1,9 @@
 """KV-cache on/off comparison experiment.
 
-Runs the same model+prompt combinations with use_cache=True and
-use_cache=False, saves a CSV, and generates a latency plot.
+Runs the same model + prompt combinations with use_cache=True and
+use_cache=False.  For each configuration, executes warmup runs (discarded)
+followed by repeated measured runs, then saves a raw CSV plus an aggregated
+summary CSV and generates a latency plot from the summary.
 
 Usage
 -----
@@ -9,6 +11,8 @@ python -m src.experiments.kv_cache \\
     --model-config configs/model_configs.yaml \\
     --model-key tinyllama \\
     --prompt-config configs/prompts.yaml \\
+    --warmup-runs 2 \\
+    --runs 5 \\
     --output data/results/kv_cache.csv
 """
 
@@ -18,8 +22,9 @@ from pathlib import Path
 
 import typer
 
+from src.benchmarks.executor import run_with_warmup
 from src.benchmarks.prompts import load_prompts_from_yaml
-from src.common.logging import save_results
+from src.common.logging import save_results, save_summary
 from src.common.metrics import BenchmarkResult
 from src.common.utils import load_model_config, repo_root
 from src.models.hf_runner import HFRunner
@@ -40,6 +45,12 @@ def main(
     output: str = typer.Option(
         "data/results/kv_cache.csv", "--output", "-o"
     ),
+    warmup_runs: int = typer.Option(
+        2, "--warmup-runs", help="Warmup iterations to discard before measuring"
+    ),
+    runs: int = typer.Option(
+        5, "--runs", help="Number of measured iterations per config"
+    ),
     plot: bool = typer.Option(True, "--plot/--no-plot"),
     seed: int = typer.Option(42, "--seed"),
 ) -> None:
@@ -53,7 +64,7 @@ def main(
     typer.echo(f"Loading model: {model_name}")
     runner = HFRunner(model_name=model_name, dtype=dtype)
 
-    results: list[BenchmarkResult] = []
+    all_results: list[BenchmarkResult] = []
 
     for bucket in ("short", "medium", "long"):
         try:
@@ -63,29 +74,36 @@ def main(
             prompt = "Describe artificial intelligence."
 
         for use_cache in (True, False):
-            typer.echo(
-                f"  bucket={bucket}  use_cache={use_cache} ...",
-                nl=False,
-            )
-            result = runner.run(
-                prompt=prompt,
+            label = f"bucket={bucket}  use_cache={use_cache}"
+            run_fn = lambda uc=use_cache, p=prompt: runner.run(  # noqa: E731
+                prompt=p,
                 max_new_tokens=max_new_tokens,
-                use_cache=use_cache,
+                use_cache=uc,
                 batch_size=1,
                 seed=seed,
             )
-            results.append(result)
-            status = f"{result.latency_ms:.0f} ms" if result.success else "FAILED"
-            typer.echo(f"  {status}")
+            results = run_with_warmup(
+                run_fn, warmup_runs=warmup_runs, measured_runs=runs, label=label
+            )
+            all_results.extend(results)
 
-    out_path = save_results(results, root / output)
-    typer.echo(f"\nResults saved to: {out_path}")
+    raw_path = save_results(all_results, root / output)
+    summary_out = save_summary(all_results, raw_path)
+    typer.echo(f"\nRaw results : {raw_path}")
+    typer.echo(f"Summary     : {summary_out}")
 
     if plot:
-        _make_plot(results, root / "data/results/plots/kv_cache_latency.png")
+        import pandas as pd
+        try:
+            summary_df = pd.read_csv(summary_out)
+        except Exception:
+            summary_df = None
+        plot_path = root / "data/results/plots/kv_cache_latency.png"
+        _make_plot(summary_df, plot_path)
 
 
-def _make_plot(results: list[BenchmarkResult], out_path: Path) -> None:
+def _make_plot(summary_df, out_path: Path) -> None:  # type: ignore[type-arg]
+    """Plot mean latency vs prompt length from the summary CSV."""
     try:
         import matplotlib.pyplot as plt
         import pandas as pd
@@ -97,18 +115,26 @@ def _make_plot(results: list[BenchmarkResult], out_path: Path) -> None:
 
     ensure_dir(out_path.parent)
 
-    df = pd.DataFrame([r.to_dict() for r in results if r.success])
-    if df.empty:
+    if summary_df is None or summary_df.empty:
+        typer.echo("Summary is empty — skipping plot")
         return
 
     fig, ax = plt.subplots(figsize=(8, 5))
-    for cache_val, grp in df.groupby("use_cache"):
+    for cache_val, grp in summary_df.groupby("use_cache"):
+        grp = grp.sort_values("prompt_length")
         label = "use_cache=True" if cache_val else "use_cache=False"
-        ax.plot(grp["prompt_length"], grp["latency_ms"], marker="o", label=label)
+        ax.plot(grp["prompt_length"], grp["latency_ms_mean"], marker="o", label=label)
+        # Light shaded band between min and max across repeated runs.
+        ax.fill_between(
+            grp["prompt_length"],
+            grp["latency_ms_min"],
+            grp["latency_ms_max"],
+            alpha=0.15,
+        )
 
     ax.set_xlabel("Prompt length (tokens)")
-    ax.set_ylabel("Latency (ms)")
-    ax.set_title("KV-cache: latency vs prompt length")
+    ax.set_ylabel("Mean latency (ms)")
+    ax.set_title("KV-cache: mean latency vs prompt length")
     ax.legend()
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)
