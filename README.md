@@ -1,6 +1,10 @@
 # LLM Serving Benchmark Lab
+> **TL;DR**
+> - KV cache is not always beneficial — only improves latency for long prompts  
+> - Batching is the highest-leverage optimization (~4–5× throughput gain)  
+> - Combining KV cache + batching yields the best performance for long-context inference
 
-Reproducible inference benchmarking for large language models — measuring KV cache, batching, quantization, and latency tradeoffs across prompt lengths.
+Reproducible LLM inference benchmarking lab for analyzing KV cache, batching, and system-level performance tradeoffs.
 
 **Demonstrates:**
 - Reproducible benchmarking with warmup + repeated-run aggregation
@@ -24,6 +28,7 @@ Reproducible inference benchmarking for large language models — measuring KV c
 ## 📊 Benchmark Results
 
 ### KV Cache vs Prompt Length
+All results below are derived from aggregated summary statistics (5 runs per configuration, after warmup).
 
 ![KV Cache Latency](data/results/matrix/tinyllama-1.1b-chat-v1.0/plots/kv_cache_latency.png)
 
@@ -32,16 +37,32 @@ Reproducible inference benchmarking for large language models — measuring KV c
 - Shaded bands show run-to-run variance across 5 measured iterations — longer sequences exhibit higher variance, likely from GPU memory pressure.
 
 ### Throughput vs Batch Size
+All results below are derived from aggregated summary statistics (5 runs per configuration, after warmup).
 
 ![Throughput vs Batch Size](data/results/matrix/tinyllama-1.1b-chat-v1.0/plots/throughput_vs_batch.png)
 
-- Throughput scales near-linearly from bs=1 to bs=4, confirming underutilised compute at batch size 1.
+- Throughput scales approximately linearly from batch size 1 → 4, indicating underutilized compute at small batch sizes.
 - KV cache provides an additional throughput boost at every batch size for long-context workloads.
 - The gap between cache=True and cache=False widens with larger batches, suggesting cache reuse benefits compound with parallelism.
+
+> These results establish a baseline for small models (TinyLlama).  
+> Larger models (e.g., Mistral-7B) are expected to show stronger KV-cache benefits due to higher compute per token.
 
 ---
 
 ## 🧠 System Design
+
+### Architecture
+
+```mermaid
+flowchart LR
+    A[Prompt Suite / Request] --> B[Runner]
+    B --> C[Executor<br/>warmup + measured runs]
+    C --> D[Aggregation<br/>summary CSV]
+    D --> E[Plots / Analysis]
+```
+
+### Project Structure
 
 ```
 configs/                   YAML-driven model registry and sweep dimensions
@@ -78,6 +99,7 @@ Design principles:
 - **Executor separation** — warmup logic lives in one place (`executor.py`), not duplicated across entry points.
 - **Aggregation before plotting** — plots always read from `*_summary.csv`, never from raw per-run rows.
 - **Auto-derived paths** — output paths are computed from `model_slug(model_name)`, keeping results organized without manual configuration.
+
 
 ---
 
