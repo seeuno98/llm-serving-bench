@@ -1,5 +1,8 @@
 """CLI entry point: run a single benchmark configuration and print / save results.
 
+Default output is written under ``data/results/single/<model_slug>/`` unless
+``--output`` is supplied explicitly.
+
 Usage
 -----
 python -m src.benchmarks.run_single \\
@@ -7,8 +10,7 @@ python -m src.benchmarks.run_single \\
     --prompt "Explain transformers in one paragraph." \\
     --max-new-tokens 128 \\
     --warmup-runs 2 \\
-    --runs 5 \\
-    --output data/results/single.csv
+    --runs 5
 """
 
 from __future__ import annotations
@@ -18,9 +20,11 @@ from pathlib import Path
 
 import typer
 
+from src.analysis.plot_results import load_summary_csv, plot_single_latency_profile
 from src.benchmarks.executor import run_with_warmup
 from src.common.logging import save_results, save_summary
 from src.common.metrics import BenchmarkResult
+from src.common.utils import model_slug, repo_root
 
 app = typer.Typer(add_completion=False)
 
@@ -46,7 +50,15 @@ def main(
     use_cache: bool = typer.Option(True, "--use-cache/--no-cache"),
     batch_size: int = typer.Option(1, "--batch-size"),
     dtype: str = typer.Option("float16", "--dtype"),
-    output: str = typer.Option("", "--output", "-o", help="Path to output CSV"),
+    output: str = typer.Option(
+        "",
+        "--output",
+        "-o",
+        help=(
+            "Raw CSV output path.  Defaults to "
+            "data/results/single/<model_slug>/single.csv"
+        ),
+    ),
     seed: int = typer.Option(42, "--seed"),
     warmup_runs: int = typer.Option(
         2, "--warmup-runs", help="Warmup iterations to discard before measuring"
@@ -56,7 +68,15 @@ def main(
     ),
     json_output: bool = typer.Option(False, "--json", help="Print results as JSON array"),
 ) -> None:
-    """Run a benchmark with warmup and repeated measured runs; save raw + summary CSV."""
+    """Run a benchmark with warmup and repeated measured runs; save raw + summary + plot."""
+    root = repo_root()
+
+    # Derive default output path when the caller did not specify one.
+    slug = model_slug(model_name)
+    raw_csv = Path(output) if output else (
+        root / "data" / "results" / "single" / slug / "single.csv"
+    )
+
     r = _build_runner(runner, model_name, quantization, dtype)
 
     label = f"{model_name} | {runner} | cache={use_cache} | bs={batch_size}"
@@ -75,15 +95,19 @@ def main(
     else:
         _print_summary(results)
 
-    any_failed = not all(res.success for res in results)
+    raw_path = save_results(results, raw_csv)
+    summary_out = save_summary(results, raw_path)
+    typer.echo(f"\nRaw results : {raw_path}")
+    typer.echo(f"Summary     : {summary_out}")
 
-    if output:
-        raw_path = save_results(results, output)
-        typer.echo(f"\nRaw results : {raw_path}")
-        summary_path = save_summary(results, raw_path)
-        typer.echo(f"Summary     : {summary_path}")
+    # Auto-generate latency profile plot.
+    plot_path = summary_out.parent / "plots" / "latency_profile.png"
+    df = load_summary_csv(summary_out)
+    if df is not None:
+        plot_single_latency_profile(df, plot_path)
+        typer.echo(f"Plot        : {plot_path}")
 
-    if any_failed:
+    if not all(res.success for res in results):
         raise typer.Exit(code=1)
 
 

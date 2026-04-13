@@ -36,4 +36,7 @@ warmup_runs: 2
 # Use more runs (>=5) for stable statistics; fewer for fast iteration.
 timed_runs: 5
 
-output_file: "data/results/matrix.csv"
+# Output path is derived automatically by run_matrix.py:
+#   single model  → data/results/matrix/<model_slug>/matrix.csv
+#   multiple      → data/results/matrix/matrix.csv
+# Override with --output when running the CLI.

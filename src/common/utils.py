@@ -103,3 +103,28 @@ def ensure_dir(path: str | Path) -> Path:
 def repo_root() -> Path:
     """Return the repository root (parent of this file's src/ directory)."""
     return Path(__file__).resolve().parents[2]
+
+
+def model_slug(model_name: str) -> str:
+    """
+    Convert a HuggingFace model name into a filesystem-safe slug.
+
+    The organisation prefix (everything before the last ``/``) is dropped so
+    that the slug stays short and unambiguous on disk.
+
+    Examples
+    --------
+    >>> model_slug("TinyLlama/TinyLlama-1.1B-Chat-v1.0")
+    'tinyllama-1.1b-chat-v1.0'
+    >>> model_slug("microsoft/phi-2")
+    'phi-2'
+    >>> model_slug("mistralai/Mistral-7B-Instruct-v0.2")
+    'mistral-7b-instruct-v0.2'
+    """
+    import re
+
+    name = model_name.split("/")[-1]   # drop org prefix
+    name = name.lower()
+    name = name.replace(" ", "-")
+    name = re.sub(r"-+", "-", name)    # collapse consecutive dashes
+    return name.strip("-")

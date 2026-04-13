@@ -1,13 +1,18 @@
 """CLI entry point: sweep over a benchmark_matrix.yaml config and save all results.
 
+When a single model_key is configured, default output is written under
+``data/results/matrix/<model_slug>/``.  Pass ``--output`` to override.
+
+``run_matrix`` is independent of ``run_single``: it reads from
+``benchmark_matrix.yaml`` and writes its own raw/summary CSVs and plots.
+It never reads ``single.csv`` or any ``run_single`` output.
+
 Usage
 -----
 python -m src.benchmarks.run_matrix \\
     --config configs/benchmark_matrix.yaml \\
-    --model-config configs/model_configs.yaml \\
     --warmup-runs 2 \\
-    --runs 5 \\
-    --output data/results/matrix.csv
+    --runs 5
 """
 
 from __future__ import annotations
@@ -18,12 +23,18 @@ from typing import Any
 
 import typer
 
+from src.analysis.plot_results import (
+    load_summary_csv,
+    default_plot_dir,
+    plot_kv_cache_latency,
+    plot_throughput_vs_batch,
+)
 from src.benchmarks.executor import run_with_warmup
 from src.benchmarks.prompts import load_prompts_from_yaml
 from src.benchmarks.run_single import _build_runner
 from src.common.logging import save_results, save_summary
 from src.common.metrics import BenchmarkResult
-from src.common.utils import load_yaml, repo_root
+from src.common.utils import load_yaml, model_slug, repo_root
 
 app = typer.Typer(add_completion=False)
 
@@ -50,7 +61,10 @@ def main(
         "",
         "--output",
         "-o",
-        help="Output CSV path (overrides matrix config)",
+        help=(
+            "Raw CSV output path.  With a single model_key defaults to "
+            "data/results/matrix/<model_slug>/matrix.csv"
+        ),
     ),
     warmup_runs: int = typer.Option(
         -1,
@@ -66,21 +80,32 @@ def main(
         False, "--dry-run", help="Print planned configs without executing"
     ),
 ) -> None:
-    """Sweep all combinations defined in benchmark_matrix.yaml."""
+    """Sweep all combinations defined in benchmark_matrix.yaml; write raw + summary + plots."""
     root = repo_root()
     matrix = load_yaml(root / config)
     model_cfgs = load_yaml(root / model_config)
 
-    output_path = output or matrix.get("output_file", "data/results/matrix.csv")
     # CLI flags take precedence over YAML; fall back to YAML or hardcoded defaults.
     n_warmup = warmup_runs if warmup_runs >= 0 else matrix.get("warmup_runs", 2)
     n_runs = runs if runs >= 0 else matrix.get("timed_runs", 5)
     max_new_tokens = matrix.get("max_new_tokens", 128)
     prompt_buckets: dict[str, int] = matrix.get("prompt_length_buckets", {"short": 64})
+    model_keys: list[str] = matrix.get("model_keys", [])
+
+    # Derive output path.
+    if output:
+        output_path = Path(output)
+    elif len(model_keys) == 1:
+        first_model_name = model_cfgs.get(model_keys[0], {}).get("model_name", model_keys[0])
+        slug = model_slug(first_model_name)
+        output_path = root / "data" / "results" / "matrix" / slug / "matrix.csv"
+    else:
+        # Multiple models: write to a shared path.
+        output_path = root / "data" / "results" / "matrix" / "matrix.csv"
 
     configs = list(
         itertools.product(
-            matrix.get("model_keys", []),
+            model_keys,
             matrix.get("runner_types", ["hf"]),
             matrix.get("quantization_levels", ["none"]),
             matrix.get("use_cache_values", [True]),
@@ -93,6 +118,7 @@ def main(
         f"Planned {len(configs)} config(s) × {n_warmup} warmup + {n_runs} measured "
         f"= {len(configs) * n_runs} total measured runs"
     )
+    typer.echo(f"Output      : {output_path}")
 
     if dry_run:
         for cfg in configs:
@@ -139,12 +165,23 @@ def main(
         all_results.extend(batch_results)
 
         # Flush raw results after each config so partial runs are not lost.
-        save_results(batch_results, root / output_path)
+        save_results(batch_results, output_path)
 
-    raw_path = (root / output_path).resolve()
-    summary_path = save_summary(all_results, raw_path)
+    raw_path = output_path.resolve()
+    summary_out = save_summary(all_results, raw_path)
     typer.echo(f"\nRaw results : {raw_path}")
-    typer.echo(f"Summary     : {summary_path}")
+    typer.echo(f"Summary     : {summary_out}")
+
+    # Auto-generate plots from the summary.
+    df = load_summary_csv(summary_out)
+    if df is not None:
+        plot_dir = default_plot_dir(summary_out)
+        kv_plot = plot_dir / "kv_cache_latency.png"
+        tp_plot = plot_dir / "throughput_vs_batch.png"
+        plot_kv_cache_latency(df, kv_plot)
+        plot_throughput_vs_batch(df, tp_plot)
+        typer.echo(f"Plot        : {kv_plot}")
+        typer.echo(f"Plot        : {tp_plot}")
 
 
 if __name__ == "__main__":

@@ -1,234 +1,227 @@
-# llm-serving-bench
+# LLM Serving Benchmark Lab
 
-A reproducible benchmark and optimization lab for LLM serving.
+Reproducible inference benchmarking for large language models — measuring KV cache, batching, quantization, and latency tradeoffs across prompt lengths.
 
-Measures and compares:
-- **TTFT** — time to first token
-- **End-to-end latency** — total generation time
-- **Tokens/sec** — output throughput
-- **Requests/sec** — serving throughput
-- **Peak memory** — GPU/CPU memory footprint
-
----
-
-## Project layout
-
-```
-llm-serving-bench/
-  configs/                  # YAML experiment configuration
-    model_configs.yaml
-    benchmark_matrix.yaml
-    prompts.yaml
-  src/
-    common/                 # Shared utilities
-      metrics.py            # MetricsCollector, BenchmarkResult schema
-      utils.py              # Config loading, device helpers
-      logging.py            # Structured CSV / parquet writer
-    models/                 # Runner abstractions
-      hf_runner.py          # HuggingFace baseline
-      hf_quantized_runner.py# 8-bit / 4-bit via bitsandbytes
-      vllm_runner.py        # Optional vLLM backend
-    benchmarks/
-      run_single.py         # Single-run CLI entry point
-      run_matrix.py         # Sweep over benchmark_matrix.yaml
-      prompts.py            # Prompt loader
-    experiments/
-      kv_cache.py           # KV-cache on/off comparison
-      batching.py           # Batch-size sweep
-      quantization.py       # Quantization comparison
-      long_context.py       # Prompt-length scaling
-    serving/
-      api.py                # FastAPI inference server
-      schemas.py            # Pydantic request/response models
-  data/
-    prompts/                # Raw prompt files
-    results/                # CSV / parquet output, plots
-  scripts/
-    run_baseline.sh
-    run_kv_cache.sh
-    run_quant.sh
-  tests/
-    test_metrics.py
-    test_prompt_loader.py
-```
+**Demonstrates:**
+- Reproducible benchmarking with warmup + repeated-run aggregation
+- KV cache vs no-cache performance across prompt lengths
+- Batch-size throughput scaling and interaction with caching
+- Modular runner abstraction (HuggingFace baseline, vLLM-ready)
+- Automatic plot generation from aggregated summary CSVs
 
 ---
 
-## Setup
+## 🔥 Key Findings
+
+- **KV cache hurts short prompts, helps long ones.** For sequences under ~60 tokens, cache overhead outweighs reuse gains. Benefit becomes measurable around 150+ tokens and grows with length.
+- **Batching is the highest-leverage optimization.** Increasing batch size from 1 → 4 yields ~3.5–5× throughput improvement across all prompt lengths — more than any single caching or quantization change.
+- **KV cache + batching compound.** For long prompts (150 tokens), the combination achieves ~255 tok/s vs ~157 tok/s for batching alone with no cache — a 60% additional gain.
+- **TTFT is slightly higher with caching enabled.** Memory allocation and state initialization add measurable first-token overhead, even when cache improves total latency.
+- **Single-run numbers are unreliable.** Warmup effects inflate cold-run latency significantly; conclusions should always come from repeated measured runs.
+
+---
+
+## 📊 Benchmark Results
+
+### KV Cache vs Prompt Length
+
+![KV Cache Latency](data/results/matrix/tinyllama-1.1b-chat-v1.0/plots/kv_cache_latency.png)
+
+- At short prompts, `use_cache=False` is faster — cache setup cost dominates.
+- The crossover point is around 100–150 tokens; beyond that, caching consistently wins.
+- Shaded bands show run-to-run variance across 5 measured iterations — longer sequences exhibit higher variance, likely from GPU memory pressure.
+
+### Throughput vs Batch Size
+
+![Throughput vs Batch Size](data/results/matrix/tinyllama-1.1b-chat-v1.0/plots/throughput_vs_batch.png)
+
+- Throughput scales near-linearly from bs=1 to bs=4, confirming underutilised compute at batch size 1.
+- KV cache provides an additional throughput boost at every batch size for long-context workloads.
+- The gap between cache=True and cache=False widens with larger batches, suggesting cache reuse benefits compound with parallelism.
+
+---
+
+## 🧠 System Design
+
+```
+configs/                   YAML-driven model registry and sweep dimensions
+src/
+  common/
+    metrics.py             BenchmarkResult dataclass — flat schema for every run
+    aggregation.py         mean / median / min / max per config group
+    logging.py             CSV / Parquet append with summary writer
+    utils.py               model_slug(), device helpers, seed management
+  models/
+    hf_runner.py           HuggingFace baseline — streaming TTFT, CUDA sync
+    hf_quantized_runner.py INT8 / INT4 via bitsandbytes
+    vllm_runner.py         vLLM offline engine (plug-in ready)
+  benchmarks/
+    executor.py            run_with_warmup() — single reusable warmup helper
+    run_single.py          CLI: one config, warmup + N measured runs
+    run_matrix.py          CLI: cartesian sweep from benchmark_matrix.yaml
+  experiments/
+    kv_cache.py            cache on/off × 3 prompt lengths
+    batching.py            batch-size sweep
+    quantization.py        none / int8 / int4 comparison
+  analysis/
+    plot_results.py        shared plotting — KV-cache, throughput, latency profile
+  serving/
+    api.py                 FastAPI inference endpoint with metrics in response
+data/results/
+  baseline/<model>/        kv_cache experiment outputs
+  single/<model>/          run_single outputs
+  matrix/<model>/          run_matrix sweep outputs
+```
+
+Design principles:
+- **Runner abstraction** — all runners share the same `.run()` interface and return `BenchmarkResult`; swapping backends requires no changes upstream.
+- **Executor separation** — warmup logic lives in one place (`executor.py`), not duplicated across entry points.
+- **Aggregation before plotting** — plots always read from `*_summary.csv`, never from raw per-run rows.
+- **Auto-derived paths** — output paths are computed from `model_slug(model_name)`, keeping results organized without manual configuration.
+
+---
+
+## ⚙️ Benchmarking Methodology
+
+| Practice | Why it matters |
+|---|---|
+| **Warmup runs (default: 2)** | First invocations incur JIT compilation, CUDA kernel launch overhead, and OS page faults. Discarding them prevents inflated cold-start numbers. |
+| **Repeated measured runs (default: 5)** | GPU scheduling and memory pressure introduce timing noise. Aggregating across runs gives stable mean/median estimates. |
+| **CUDA synchronize before/after** | `torch.cuda.synchronize()` ensures all kernels complete before the clock stops, preventing async GPU work from being excluded from latency. |
+| **`torch.no_grad()` in worker thread** | Generation runs in a background thread for streaming TTFT; `no_grad` is thread-local and must be set inside the thread. |
+| **Token count from streamer** | Output token count is taken from streamed chunks, not by re-tokenizing joined text — which can give different counts due to subword boundary effects. |
+| **Summary CSV separate from raw** | Raw CSV preserves every run (useful for variance analysis); summary CSV aggregates per config for plotting and comparison. |
+
+**Metrics collected per run:**
+
+| Metric | Definition |
+|---|---|
+| `ttft_ms` | Wall-clock time from generation start to first output token |
+| `latency_ms` | Total generation time (prompt → last token) |
+| `tokens_per_sec` | Output tokens ÷ latency in seconds |
+| `peak_memory_mb` | Peak GPU allocated memory during generation |
+
+---
+
+## 🚀 Quick Start
 
 ```bash
-# 1. Create and activate a virtual environment
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-
-# 2. Install dependencies
+# Install dependencies
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-
-# 3. (Optional) Install vLLM — needs a matching CUDA build
-#    See https://docs.vllm.ai/en/latest/getting_started/installation.html
 ```
 
----
-
-## Quick start — first benchmark
-
-> **Note:** First-run latency can be inflated by JIT compilation, GPU cache
-> warming, and OS-level memory effects.  Always use repeated measured runs
-> and discard warmup iterations — do not draw conclusions from a single cold
-> execution.
-
+### Baseline KV-cache experiment
 ```bash
-# Run the baseline KV-cache comparison (2 warmup + 5 measured runs per config)
 bash scripts/run_baseline.sh
-
-# Or invoke the experiment directly with explicit warmup and run counts:
-python -m src.experiments.kv_cache \
-    --model-key tinyllama \
-    --warmup-runs 2 \
-    --runs 5 \
-    --output data/results/baseline.csv
 ```
 
-After the run you'll find:
-- `data/results/baseline.csv` — raw per-run metrics (all measured iterations)
-- `data/results/baseline_summary.csv` — aggregated stats (mean/median/min/max per config)
-- `data/results/plots/kv_cache_latency.png` — latency plot (drawn from summary means)
-
----
-
-## Running individual benchmarks
-
-### Single benchmark (with warmup + repeated runs)
+### Single benchmark (custom prompt)
 ```bash
 python -m src.benchmarks.run_single \
     --model-name TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --prompt "Explain transformers in one paragraph." \
-    --max-new-tokens 128 \
-    --warmup-runs 2 \
-    --runs 5 \
-    --output data/results/single.csv
+    --warmup-runs 2 --runs 5
 ```
 
 ### Full matrix sweep
 ```bash
 python -m src.benchmarks.run_matrix \
     --config configs/benchmark_matrix.yaml \
-    --warmup-runs 2 \
-    --runs 5 \
-    --output data/results/matrix.csv
+    --warmup-runs 2 --runs 5
 ```
-This produces both `matrix.csv` (raw) and `matrix_summary.csv` (aggregated).
 
-### Quantization comparison
+### Regenerate plots from existing summary
 ```bash
-bash scripts/run_quant.sh
+python -m src.analysis.plot_results \
+    --input data/results/matrix/tinyllama-1.1b-chat-v1.0/matrix_summary.csv
 ```
 
 ---
 
-## FastAPI serving
+## 📁 Output Structure
 
-```bash
-uvicorn src.serving.api:app --host 0.0.0.0 --port 8000
+Every command automatically writes three artifacts:
 
-# POST a generation request
-curl -X POST http://localhost:8000/generate \
-     -H "Content-Type: application/json" \
-     -d '{"prompt": "Hello world", "max_new_tokens": 64}'
+```
+data/results/
+  baseline/<model_slug>/
+    baseline.csv              # raw — one row per measured run
+    baseline_summary.csv      # aggregated — mean/median/min/max per config
+    plots/
+      kv_cache_latency.png
+
+  single/<model_slug>/
+    single.csv
+    single_summary.csv
+    plots/
+      latency_profile.png
+
+  matrix/<model_slug>/
+    matrix.csv
+    matrix_summary.csv
+    plots/
+      kv_cache_latency.png
+      throughput_vs_batch.png
+```
+
+`model_slug` is derived automatically from the HuggingFace model name  
+(e.g. `TinyLlama/TinyLlama-1.1B-Chat-v1.0` → `tinyllama-1.1b-chat-v1.0`).
+
+---
+
+## 🛠️ Configuration
+
+**Add a model** — edit [`configs/model_configs.yaml`](configs/model_configs.yaml):
+```yaml
+my_model:
+  model_name: "org/model-id"
+  dtype: "bfloat16"
+  device_map: "auto"
+```
+
+**Define a sweep** — edit [`configs/benchmark_matrix.yaml`](configs/benchmark_matrix.yaml):
+```yaml
+model_keys: [my_model]
+batch_sizes: [1, 4, 8]
+use_cache_values: [true, false]
+warmup_runs: 2
+timed_runs: 5
 ```
 
 ---
 
-## Running tests
+## 🚀 Future Work
 
-```bash
-pytest tests/ -v
-```
+- **Larger models** — Mistral 7B, LLaMA 3 8B inference profiles
+- **Quantization sweep** — INT8 vs INT4 latency/quality tradeoff at scale
+- **Long-context benchmarking** — prompt lengths up to 4096+ tokens
+- **vLLM comparison** — continuous batching vs HF generate() at matched throughput
+- **p95 / p99 latency** — tail latency metrics for serving SLO analysis
+- **Speculative decoding** — draft model acceleration on long outputs
+- **Distributed serving** — multi-GPU tensor parallel benchmarking
 
 ---
 
-## Metrics schema
+## Metrics Schema
 
-Each benchmark row saved to CSV:
+Full raw CSV schema — one row per measured run:
 
 | Field | Type | Description |
 |---|---|---|
-| timestamp | str (ISO-8601) | Wall-clock time of the run |
-| runner_type | str | `hf`, `hf_quantized`, `vllm` |
-| model_name | str | HuggingFace model ID |
-| quantization | str | `none`, `int8`, `int4` |
-| use_cache | bool | KV-cache enabled |
-| batch_size | int | Number of sequences per batch |
-| prompt_length | int | Input token count |
-| max_new_tokens | int | Generation budget |
-| ttft_ms | float | Time to first token (ms) |
-| latency_ms | float | Total generation latency (ms) |
-| tokens_per_sec | float | Output tokens per second |
-| peak_memory_mb | float | Peak GPU/CPU memory (MB) |
-| success | bool | Whether the run completed |
-| error_message | str | Error description if `success=False` |
+| `timestamp` | ISO-8601 str | Wall-clock time of the run |
+| `runner_type` | str | `hf`, `hf_quantized`, `vllm` |
+| `model_name` | str | HuggingFace model ID |
+| `quantization` | str | `none`, `int8`, `int4` |
+| `use_cache` | bool | KV-cache enabled |
+| `batch_size` | int | Sequences per batch |
+| `prompt_length` | int | Input token count |
+| `max_new_tokens` | int | Generation budget |
+| `ttft_ms` | float | Time to first token (ms) |
+| `latency_ms` | float | Total generation latency (ms) |
+| `tokens_per_sec` | float | Output tokens / second |
+| `peak_memory_mb` | float | Peak GPU/CPU memory (MB) |
+| `success` | bool | Whether the run completed |
+| `error_message` | str | Error detail if `success=False` |
 
----
-
-## KV Cache Benchmark Findings
-
-We evaluated the impact of KV caching on inference performance across different prompt lengths using TinyLlama (1.1B).
-
-### Key observations
-* **Short prompts (≤ 6 tokens)**
-
-  KV cache degrades performance:
-
-  * latency increased from ~185 ms → ~242 ms
-  * throughput decreased from ~72 → ~54 tokens/sec
-
-* **Medium prompts (~60 tokens)**
-
-  KV cache still shows slight overhead with minimal benefit.
-
-* **Longer prompts (~150 tokens)**
-
-  KV cache becomes beneficial:
-  * latency reduced from ~2545 ms → ~2303 ms
-  * throughput improved from ~50 → ~58 tokens/sec
-  
-### Insight
-
-KV cache introduces overhead (memory allocation, bookkeeping) and is not universally beneficial.
-It provides measurable gains only once sequence length is sufficiently large to amortize that overhead.
-
-### Additional observations
-* **Time-to-first-token (TTFT)** is slightly higher with caching, indicating initialization cost.
-* **Variance increases for longer sequences**, likely due to GPU memory pressure and kernel scheduling effects.
-
-
-## Batching Findings
-
-### Batching impact
-
-Increasing batch size from 1 → 4 significantly improves throughput:
-
-- Short prompts:
-  - ~70 → ~250 tokens/sec (~3.5x increase)
-
-- Long prompts:
-  - ~50 → ~255 tokens/sec (~5x increase)
-
-Batching amortizes model compute across multiple requests, making it one of the most effective strategies for improving inference throughput.
-
-### Interaction with KV cache
-
-For long prompts (150 tokens):
-
-- KV cache + batching achieved the highest throughput (~255 tokens/sec)
-- No-cache + batching was significantly slower (~157 tokens/sec)
-
-This suggests that:
-- batching improves overall utilization
-- KV cache improves per-sequence efficiency
-- combining both yields the best performance for long-context inference
-
-## Configuration
-
-Edit `configs/model_configs.yaml` to add models, and `configs/benchmark_matrix.yaml`
-to define sweep dimensions (batch sizes, quantization levels, prompt lengths).
+Summary CSV adds: `num_runs`, `success_rate`, and `{metric}_{mean,median,min,max}` for each numeric field.

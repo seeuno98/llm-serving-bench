@@ -5,15 +5,15 @@ use_cache=False.  For each configuration, executes warmup runs (discarded)
 followed by repeated measured runs, then saves a raw CSV plus an aggregated
 summary CSV and generates a latency plot from the summary.
 
+Default output is organised under ``data/results/baseline/<model_slug>/``
+unless ``--output`` is supplied explicitly.
+
 Usage
 -----
 python -m src.experiments.kv_cache \\
-    --model-config configs/model_configs.yaml \\
     --model-key tinyllama \\
-    --prompt-config configs/prompts.yaml \\
     --warmup-runs 2 \\
-    --runs 5 \\
-    --output data/results/kv_cache.csv
+    --runs 5
 """
 
 from __future__ import annotations
@@ -22,12 +22,12 @@ from pathlib import Path
 
 import typer
 
+from src.analysis.plot_results import load_summary_csv, plot_kv_cache_latency
 from src.benchmarks.executor import run_with_warmup
 from src.benchmarks.prompts import load_prompts_from_yaml
 from src.common.logging import save_results, save_summary
 from src.common.metrics import BenchmarkResult
-from src.common.utils import load_model_config, repo_root
-from src.models.hf_runner import HFRunner
+from src.common.utils import load_model_config, model_slug, repo_root
 
 app = typer.Typer(add_completion=False)
 
@@ -43,7 +43,13 @@ def main(
     ),
     max_new_tokens: int = typer.Option(128, "--max-new-tokens"),
     output: str = typer.Option(
-        "data/results/kv_cache.csv", "--output", "-o"
+        "",
+        "--output",
+        "-o",
+        help=(
+            "Raw CSV output path.  Defaults to "
+            "data/results/baseline/<model_slug>/baseline.csv"
+        ),
     ),
     warmup_runs: int = typer.Option(
         2, "--warmup-runs", help="Warmup iterations to discard before measuring"
@@ -61,7 +67,14 @@ def main(
     model_name: str = cfg["model_name"]
     dtype: str = cfg.get("dtype", "float16")
 
+    # Derive default output path from the model slug when not overridden.
+    slug = model_slug(model_name)
+    raw_csv = Path(output) if output else (
+        root / "data" / "results" / "baseline" / slug / "baseline.csv"
+    )
+
     typer.echo(f"Loading model: {model_name}")
+    from src.models.hf_runner import HFRunner
     runner = HFRunner(model_name=model_name, dtype=dtype)
 
     all_results: list[BenchmarkResult] = []
@@ -87,59 +100,16 @@ def main(
             )
             all_results.extend(results)
 
-    raw_path = save_results(all_results, root / output)
+    raw_path = save_results(all_results, raw_csv)
     summary_out = save_summary(all_results, raw_path)
     typer.echo(f"\nRaw results : {raw_path}")
     typer.echo(f"Summary     : {summary_out}")
 
     if plot:
-        import pandas as pd
-        try:
-            summary_df = pd.read_csv(summary_out)
-        except Exception:
-            summary_df = None
-        plot_path = root / "data/results/plots/kv_cache_latency.png"
-        _make_plot(summary_df, plot_path)
-
-
-def _make_plot(summary_df, out_path: Path) -> None:  # type: ignore[type-arg]
-    """Plot mean latency vs prompt length from the summary CSV."""
-    try:
-        import matplotlib.pyplot as plt
-        import pandas as pd
-    except ImportError:
-        typer.echo("matplotlib/pandas not available — skipping plot")
-        return
-
-    from src.common.utils import ensure_dir
-
-    ensure_dir(out_path.parent)
-
-    if summary_df is None or summary_df.empty:
-        typer.echo("Summary is empty — skipping plot")
-        return
-
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for cache_val, grp in summary_df.groupby("use_cache"):
-        grp = grp.sort_values("prompt_length")
-        label = "use_cache=True" if cache_val else "use_cache=False"
-        ax.plot(grp["prompt_length"], grp["latency_ms_mean"], marker="o", label=label)
-        # Light shaded band between min and max across repeated runs.
-        ax.fill_between(
-            grp["prompt_length"],
-            grp["latency_ms_min"],
-            grp["latency_ms_max"],
-            alpha=0.15,
-        )
-
-    ax.set_xlabel("Prompt length (tokens)")
-    ax.set_ylabel("Mean latency (ms)")
-    ax.set_title("KV-cache: mean latency vs prompt length")
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
-    typer.echo(f"Plot saved to: {out_path}")
+        plot_dir = summary_out.parent / "plots"
+        df = load_summary_csv(summary_out)
+        if df is not None:
+            plot_kv_cache_latency(df, plot_dir / "kv_cache_latency.png")
 
 
 if __name__ == "__main__":

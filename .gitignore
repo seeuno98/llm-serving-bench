@@ -26,13 +26,16 @@ ENV/
 # Jupyter
 .ipynb_checkpoints/
 
-# Results and data (keep directory structure, ignore output files)
-data/results/*.csv
-data/results/*.parquet
-data/results/plots/*.png
-data/results/plots/*.pdf
-!data/results/.gitkeep
-!data/results/plots/.gitkeep
+# Ignore all results by default
+data/results/**
+
+# Keep folder structure
+!data/results/
+!data/results/**/
+!data/results/**/.gitkeep
+
+# Allow ONLY matrix plots
+!data/results/matrix/**/plots/*.png
 
 # Model cache / weights (can be large)
 *.bin
